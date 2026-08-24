@@ -31,7 +31,11 @@ Deploy `dist/` to any static host. It must be served over HTTPS (or localhost) �
 
 ### GitHub Pages
 
-`.github/workflows/deploy.yml` builds and publishes on every push to the default branch, and turns Pages on the first time it runs, so there's nothing to configure by hand. The site lands at:
+`.github/workflows/deploy.yml` builds and publishes on every push to the default branch.
+
+**One-time setup:** in the repo, go to **Settings → Pages → Build and deployment → Source** and pick **GitHub Actions**. This can't be automated — creating a Pages site needs repo-admin rights, and the workflow's `GITHUB_TOKEN` is refused with `Resource not accessible by integration`. If the source is left on "Deploy from a branch", GitHub publishes the raw repo root instead of the build, and you get a blank page: the source `index.html` points at `/src/main.tsx`, which only exists during development.
+
+The site lands at:
 
 ```
 https://claudekovalenko.github.io/time-rhythm-tracker/
