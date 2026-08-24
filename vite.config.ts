@@ -2,7 +2,15 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
+/**
+ * GitHub Pages serves this repo from /time-rhythm-tracker/, not the domain
+ * root, so the deploy workflow sets BASE_PATH. Local dev and a plain build
+ * stay at "/" where they belong.
+ */
+const base = process.env.BASE_PATH || '/'
+
 export default defineConfig({
+  base,
   plugins: [
     react(),
     VitePWA({
@@ -16,8 +24,8 @@ export default defineConfig({
         background_color: '#1a1a19',
         display: 'standalone',
         orientation: 'portrait',
-        start_url: '/',
-        scope: '/',
+        // start_url and scope are derived from `base` by the plugin, so they
+        // follow the deploy target instead of hardcoding the domain root.
         categories: ['productivity', 'lifestyle'],
         icons: [
           { src: 'icon-192.png', sizes: '192x192', type: 'image/png' },

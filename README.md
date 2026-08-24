@@ -29,6 +29,21 @@ npm run preview    # serve the built app
 
 Deploy `dist/` to any static host. It must be served over HTTPS (or localhost) — microphone access and service workers both require a secure context.
 
+### GitHub Pages
+
+`.github/workflows/deploy.yml` builds and publishes on every push to the default branch, and turns Pages on the first time it runs, so there's nothing to configure by hand. The site lands at:
+
+```
+https://claudekovalenko.github.io/time-rhythm-tracker/
+```
+
+Pages serves from a subpath rather than the domain root, so the workflow sets `BASE_PATH=/time-rhythm-tracker/`. Local dev and a plain `npm run build` stay at `/`. If you preview a Pages-style build locally, pass the same variable to both commands or the assets 404:
+
+```bash
+BASE_PATH=/time-rhythm-tracker/ npm run build
+BASE_PATH=/time-rhythm-tracker/ npm run preview
+```
+
 ## Wiring up the AI
 
 The app works with no key at all: entries are logged with a keyword-based category guess you can correct by hand. Categorization gets much better with a model behind it. Two ways to do that, in **Settings → AI categorization**:
