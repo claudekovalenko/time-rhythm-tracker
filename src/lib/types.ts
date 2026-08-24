@@ -76,22 +76,3 @@ export interface Settings {
   /** Auto-fill from the end of the last entry when you do not state a start. */
   autoFillGaps: boolean
 }
-
-/** What the AI returns for one segment of an utterance. */
-export interface AiSegment {
-  summary: string
-  detail?: string
-  category: string
-  isSideQuest: boolean
-  sideQuestReason?: string
-  tags: string[]
-  durationMin: number
-  /** Minutes before the capture time that this segment started. */
-  startOffsetMinAgo: number
-}
-
-export interface AiResult {
-  segments: AiSegment[]
-  /** Set when the model could not make sense of the utterance. */
-  note?: string
-}

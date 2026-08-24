@@ -1,8 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk'
 import { jsonSchemaOutputFormat } from '@anthropic-ai/sdk/helpers/json-schema'
-import type { AiResult, Category, Entry, Settings } from './types'
+import type { Category, Entry, Settings } from './types'
 import { guessCategory, guessSideQuest } from './categories'
-import { dayKey, dayStart, fmtClock, HOUR, MIN } from './time'
+import { HOUR, MIN, dayStart, fmtClock } from './time'
 
 export class AiNotConfigured extends Error {
   constructor() {
@@ -31,184 +31,12 @@ function client(s: Settings): Anthropic {
   throw new AiNotConfigured()
 }
 
-/** JSON Schema for the log-splitting call. Category enum is built per-user. */
-function segmentSchema(categoryIds: string[]) {
-  return {
-    type: 'object',
-    properties: {
-      segments: {
-        type: 'array',
-        description: 'One entry per distinct activity mentioned, in chronological order.',
-        items: {
-          type: 'object',
-          properties: {
-            summary: { type: 'string', description: 'Under 8 words, past tense, specific.' },
-            detail: { type: 'string', description: 'Any extra substance from the utterance. Empty string if none.' },
-            category: { type: 'string', enum: categoryIds },
-            isSideQuest: { type: 'boolean' },
-            sideQuestReason: { type: 'string', description: 'Empty string when not a side quest.' },
-            tags: { type: 'array', items: { type: 'string' }, description: '0-3 lowercase topic tags, e.g. project or tool names.' },
-            durationMin: { type: 'number', description: 'Length of this activity in minutes.' },
-            startOffsetMinAgo: { type: 'number', description: 'Minutes before now that this activity began.' },
-          },
-          required: ['summary', 'detail', 'category', 'isSideQuest', 'sideQuestReason', 'tags', 'durationMin', 'startOffsetMinAgo'],
-          additionalProperties: false,
-        },
-      },
-      note: { type: 'string', description: 'Empty string unless the utterance was too vague to log.' },
-    },
-    required: ['segments', 'note'],
-    additionalProperties: false,
-  } as const
-}
-
-function systemPrompt(categories: Category[], contextNote?: string): string {
-  const taxonomy = categories
-    .filter((c) => !c.archived)
-    .map((c) => `- ${c.id}: ${c.label}${c.hint ? ` — ${c.hint}` : ''}`)
-    .join('\n')
-
-  return `You turn a spoken log of "here is what I just did" into structured time entries.
-
-The person speaks casually, in one breath, often covering several activities at once. Your job is to split that into separate entries and place each one on the clock.
-
-## Categories
-${taxonomy}
-
-## Splitting
-- One entry per genuinely distinct activity. "I did standup then reviewed PRs for an hour" is two entries; "I fixed the login bug" is one.
-- Do not invent activities that were not mentioned. Do not pad a short utterance into many entries.
-- Keep entries in chronological order, earliest first.
-
-## Placing entries on the clock
-- \`startOffsetMinAgo\` counts backwards from now. An activity that ran from 45 to 20 minutes ago has startOffsetMinAgo 45 and durationMin 25.
-- Honour stated times exactly ("from 9 to 10:30", "the last two hours").
-- When durations are implied but not stated, divide the covered window in proportion to how much the person said about each activity.
-- When no window is stated at all, use the untracked gap given below, and fill it completely.
-- Never produce overlapping segments and never place a segment in the future: startOffsetMinAgo must be >= durationMin >= 1.
-
-## Side quests
-A side quest is work that was not what the person set out to do — an unplanned detour, a rabbit hole, an interruption they got pulled into, a task that displaced the thing they meant to do.
-- Set \`isSideQuest\` true only when the utterance actually signals this: "got sidetracked", "ended up", "meant to X but", "someone pulled me into", "went down a rabbit hole", or a clear interruption.
-- Routine planned work, scheduled meetings, and deliberate breaks are not side quests.
-- When true, \`sideQuestReason\` is a short phrase naming the detour. When false, it is an empty string.
-
-## Summaries
-Write \`summary\` in past tense, under 8 words, and specific: "Debugged Stripe webhook retries", not "Worked on stuff". Put anything that does not fit into \`detail\`.
-${contextNote ? `\n## About this person's work\n${contextNote}\n` : ''}
-Return only the structured object.`
-}
-
-export interface AnalyzeContext {
-  categories: Category[]
-  settings: Settings
-  /** Epoch ms the utterance was captured — the anchor for "N minutes ago". */
-  capturedAt: number
-  /** End of the last logged entry, so the model can fill the untracked gap. */
-  lastEntryEnd: number | null
-}
-
-/** Splits one utterance into categorized, clock-placed entries. */
-export async function analyzeUtterance(text: string, ctx: AnalyzeContext): Promise<AiResult> {
-  const { categories, settings, capturedAt, lastEntryEnd } = ctx
-  const ids = categories.filter((c) => !c.archived).map((c) => c.id)
-  const anthropic = client(settings)
-
-  const gapMin = lastEntryEnd ? Math.round((capturedAt - lastEntryEnd) / MIN) : null
-  const gapLine =
-    settings.autoFillGaps && gapMin !== null && gapMin > 0 && gapMin < 16 * 60
-      ? `The last logged entry ended at ${fmtClock(lastEntryEnd!)}, so there are ${gapMin} untracked minutes. If the utterance does not state its own window, cover exactly that gap.`
-      : 'There is no recent untracked gap to anchor to. If the utterance does not state a window, infer a reasonable one from what was said.'
-
-  const res = await anthropic.messages.parse({
-    model: settings.model,
-    max_tokens: 4096,
-    output_config: {
-      effort: 'low',
-      format: jsonSchemaOutputFormat(segmentSchema(ids) as never),
-    },
-    system: systemPrompt(categories, settings.contextNote),
-    messages: [
-      {
-        role: 'user',
-        content: `Now: ${new Date(capturedAt).toLocaleString()}.
-${gapLine}
-
-Log this:
-"""
-${text.trim()}
-"""`,
-      },
-    ],
-  })
-
-  const parsed = res.parsed_output as AiResult | null
-  if (!parsed || !Array.isArray(parsed.segments)) {
-    throw new Error('The model returned no usable segments.')
-  }
-  return sanitize(parsed, ids)
-}
-
-/** Guards against a model that ignores the ordering and bounds rules. */
-function sanitize(result: AiResult, validIds: string[]): AiResult {
-  const segments = result.segments
-    .map((s) => {
-      const durationMin = Math.max(1, Math.round(Number(s.durationMin) || 1))
-      const startOffsetMinAgo = Math.max(durationMin, Math.round(Number(s.startOffsetMinAgo) || durationMin))
-      return {
-        summary: String(s.summary || '').trim() || 'Untitled',
-        detail: String(s.detail || '').trim() || undefined,
-        category: validIds.includes(s.category) ? s.category : 'other',
-        isSideQuest: Boolean(s.isSideQuest),
-        sideQuestReason: String(s.sideQuestReason || '').trim() || undefined,
-        tags: Array.isArray(s.tags) ? s.tags.slice(0, 3).map((t) => String(t).toLowerCase().trim()).filter(Boolean) : [],
-        durationMin,
-        startOffsetMinAgo,
-      }
-    })
-    // Earliest first, so the timeline reads in order.
-    .sort((a, b) => b.startOffsetMinAgo - a.startOffsetMinAgo)
-
-  return { segments, note: result.note?.trim() || undefined }
-}
-
 /**
- * Used when no key is set, or when a call fails. Logs the utterance as one
- * entry over the untracked gap with a keyword-guessed category, so the time is
- * captured now and can be enriched later.
+ * One schema for everything you say. Absolute clock times rather than offsets,
+ * because they work equally well for "the past 45 minutes" and for a whole
+ * morning narrated out of order.
  */
-export function localFallback(text: string, ctx: Pick<AnalyzeContext, 'capturedAt' | 'lastEntryEnd'>): AiResult {
-  const gapMin = ctx.lastEntryEnd ? Math.round((ctx.capturedAt - ctx.lastEntryEnd) / MIN) : 30
-  const durationMin = Math.round(Math.min(Math.max(gapMin, 5), 8 * 60))
-  const stated = parseStatedDuration(text)
-  const finalDuration = stated ?? durationMin
-  const summary = leadSentence(text)
-  return {
-    segments: [
-      {
-        summary,
-        // Always keep the full utterance. Without a model there is nothing
-        // intelligent to compress it into, and losing what you said is far
-        // worse than a slightly redundant detail line.
-        detail: text.trim() === summary ? undefined : text.trim(),
-        category: guessCategory(text),
-        isSideQuest: guessSideQuest(text),
-        sideQuestReason: guessSideQuest(text) ? 'Detour language in the log' : undefined,
-        tags: [],
-        durationMin: finalDuration,
-        startOffsetMinAgo: finalDuration,
-      },
-    ],
-  }
-}
-
-/* ---------------------------------------------------------------
-   Day recap — one long "here is how today went" instead of one short
-   "here is what I just did". Absolute clock times fit how people
-   actually narrate a whole day ("standup at 9:30, then until lunch").
-   --------------------------------------------------------------- */
-
-function recapSchema(categoryIds: string[]) {
+function logSchema(categoryIds: string[]) {
   return {
     type: 'object',
     properties: {
@@ -219,91 +47,106 @@ function recapSchema(categoryIds: string[]) {
           type: 'object',
           properties: {
             summary: { type: 'string', description: 'Under 8 words, past tense, specific.' },
-            detail: { type: 'string', description: 'Extra substance from the recap. Empty string if none.' },
+            detail: { type: 'string', description: 'Extra substance worth keeping. Empty string if none.' },
             category: { type: 'string', enum: categoryIds },
             isSideQuest: { type: 'boolean' },
             sideQuestReason: { type: 'string', description: 'Empty string when not a side quest.' },
             tags: { type: 'array', items: { type: 'string' }, description: '0-3 lowercase topic tags.' },
             startTime: { type: 'string', description: '24-hour local clock time, HH:MM, e.g. "09:30".' },
             endTime: { type: 'string', description: '24-hour local clock time, HH:MM, e.g. "11:00".' },
-            uncertain: { type: 'boolean', description: 'True when the timing was inferred rather than stated.' },
           },
-          required: ['summary', 'detail', 'category', 'isSideQuest', 'sideQuestReason', 'tags', 'startTime', 'endTime', 'uncertain'],
+          required: ['summary', 'detail', 'category', 'isSideQuest', 'sideQuestReason', 'tags', 'startTime', 'endTime'],
           additionalProperties: false,
         },
       },
-      note: { type: 'string', description: 'Empty string unless something could not be placed.' },
+      note: { type: 'string', description: 'Empty string unless something could not be placed at all.' },
     },
     required: ['entries', 'note'],
     additionalProperties: false,
   } as const
 }
 
-export interface RecapContext {
+export interface LogContext {
   categories: Category[]
   settings: Settings
-  /** Any timestamp inside the day being reconstructed. */
-  dayAnchor: number
-  /** Entries already logged for that day, so the model can work around them. */
+  /** When this was said — the anchor for "just now" and "the past hour". */
+  capturedAt: number
+  /** End of the most recent entry, so a short update can fill the gap. */
+  lastEntryEnd: number | null
+  /** Entries already logged for this day, so it works around them. */
   existing: Entry[]
 }
 
 /**
- * Reconstructs a whole day from one long spoken recap. Unlike
- * analyzeUtterance this is not anchored to "just now" — it lays out the day
- * on the clock from whatever the person narrates, in any order.
+ * Turns whatever you said into categorized entries on the clock.
+ *
+ * There is deliberately no mode switch: the same call handles "just finished a
+ * standup" and ten minutes of narrating the whole day. How much ground the
+ * utterance covers is something the model can read from the utterance itself,
+ * so making the person declare it up front is a question that did not need
+ * asking.
  */
-export async function analyzeDayRecap(text: string, ctx: RecapContext): Promise<Entry[]> {
-  const { categories, settings, dayAnchor, existing } = ctx
+export async function analyzeLog(text: string, ctx: LogContext): Promise<Entry[]> {
+  const { categories, settings, capturedAt, lastEntryEnd, existing } = ctx
   const ids = categories.filter((c) => !c.archived).map((c) => c.id)
   const anthropic = client(settings)
 
-  const from = dayStart(dayAnchor, settings.dayStartHour)
-  const now = Date.now()
-  const isToday = dayKey(dayAnchor, settings.dayStartHour) === dayKey(now, settings.dayStartHour)
-
+  const from = dayStart(capturedAt, settings.dayStartHour)
   const taxonomy = categories
     .filter((c) => !c.archived)
     .map((c) => `- ${c.id}: ${c.label}${c.hint ? ` — ${c.hint}` : ''}`)
     .join('\n')
 
+  const gapMin = lastEntryEnd ? Math.round((capturedAt - lastEntryEnd) / MIN) : null
+  const gapLine =
+    settings.autoFillGaps && gapMin !== null && gapMin > 0 && gapMin < 16 * 60
+      ? `The last logged entry ended at ${fmtClock(lastEntryEnd!)}, leaving ${gapMin} untracked minutes before now.`
+      : 'There is no recent untracked gap to anchor to.'
+
   const alreadyLogged = existing.length
-    ? `Already logged for this day (do not duplicate these unless the recap clearly revises them):\n${existing
+    ? `Already logged today:\n${existing
         .map((e) => `- ${fmtClock(e.startedAt)}–${fmtClock(e.endedAt)} ${e.summary}`)
         .join('\n')}`
-    : 'Nothing has been logged for this day yet.'
+    : 'Nothing has been logged today yet.'
 
   const res = await anthropic.messages.parse({
     model: settings.model,
-    // A full day can be a dozen-plus entries; leave room rather than truncate.
+    // A single update is a couple of entries; a whole-day account can be
+    // fifteen. Leave room rather than truncate mid-day.
     max_tokens: 8192,
     output_config: {
-      // Harder than a single utterance: times must be reconciled across a
-      // whole narration, so give it more room to reason than the quick path.
       effort: 'medium',
-      format: jsonSchemaOutputFormat(recapSchema(ids) as never),
+      format: jsonSchemaOutputFormat(logSchema(ids) as never),
     },
-    system: `You reconstruct a person's whole day from a long, rambling spoken recap of how it went.
+    system: `You turn what someone says about their time into structured entries and sort them into categories.
 
-They are talking freely, out of order, with vague timing ("late morning", "after lunch", "a couple hours"). Turn all of it into a clean, ordered set of time entries.
+They talk casually and at whatever length suits them. Sometimes it is one line about the last half hour. Sometimes it is a long, out-of-order account of the whole day. Handle both the same way: pull out every distinct activity, categorize it, and place it on the clock.
 
 ## Categories
 ${taxonomy}
 
+Every entry gets exactly one category, chosen from the ids above. Read the category hints — they describe how this particular person works, and they matter more than the category's name.
+
+## Splitting
+- One entry per genuinely distinct activity. "Standup then PR review for an hour" is two entries. "Fixed the login bug" is one.
+- A long account usually yields many entries. Do not compress an hour-by-hour narration into three blocks.
+- Capture everything mentioned, including meals, breaks, commutes, and interruptions.
+- Never invent activities that were not mentioned.
+
 ## Placing entries on the clock
 - Give every entry a startTime and endTime as 24-hour local clock times, "HH:MM".
 - Honour stated clock times exactly. "Standup at 9:30" starts at 09:30.
-- Resolve relative language against the rest of the day: "after lunch" starts when lunch ended; "first thing" is the start of their day; "a couple hours on X" is a 2-hour block placed where the narration puts it.
-- Entries must not overlap. Order them earliest first.
-- Set \`uncertain\` true when you placed or sized something from inference rather than a stated time, so they know what to check.
-- Do not invent activities that were not mentioned, and do not pad vague statements into precise-looking blocks beyond what was said.
-- Leave real gaps as gaps. An unaccounted hour is information, not a problem to paper over.
-
-## Coverage
-Capture everything mentioned, including meals, breaks, commutes, and interruptions. A recap of a whole day usually yields many entries — do not compress it into three.
+- Resolve relative phrases against the rest of what was said: "after lunch" starts when lunch ended, "a couple hours on X" is a 2-hour block where the narration puts it, "the past 45 minutes" ends now.
+- If the utterance covers only recent time and states no window, fill the untracked gap described below.
+- Entries must not overlap each other, and nothing may be placed in the future.
+- Leave real gaps as gaps. An unaccounted hour is information, not a hole to paper over.
+- Do not manufacture precision. If timing is genuinely vague, pick a reasonable block and keep it round.
 
 ## Side quests
-A side quest is work that was not what they set out to do — an unplanned detour, a rabbit hole, an interruption they got pulled into, something that displaced their intent. Set \`isSideQuest\` only when the recap signals that; routine planned work and deliberate breaks are not side quests. \`sideQuestReason\` is a short phrase, or an empty string.
+A side quest is work that was not what they set out to do — an unplanned detour, a rabbit hole, an interruption they got pulled into, something that displaced their intent.
+- Set \`isSideQuest\` only when what they said signals that: "got sidetracked", "ended up", "meant to X but", "someone pulled me into", "went down a rabbit hole".
+- Routine planned work, scheduled meetings, and deliberate breaks are not side quests.
+- \`sideQuestReason\` is a short phrase naming the detour, or an empty string.
 
 ## Summaries
 Past tense, under 8 words, specific: "Debugged Stripe webhook retries", not "Worked on stuff". Anything that does not fit goes in \`detail\`.
@@ -312,12 +155,12 @@ Return only the structured object.`,
     messages: [
       {
         role: 'user',
-        content: `The day being reconstructed starts at ${fmtClock(from)} and runs 24 hours from there.
-${isToday ? `It is currently ${fmtClock(now)}, so nothing should be placed after that.` : 'This is a past day, so it may run to its end.'}
+        content: `It is now ${fmtClock(capturedAt)} on ${new Date(capturedAt).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })}. The day being logged starts at ${fmtClock(from)}.
+${gapLine}
 
 ${alreadyLogged}
 
-Here is the recap:
+Here is what they said:
 """
 ${text.trim()}
 """`,
@@ -325,16 +168,14 @@ ${text.trim()}
     ],
   })
 
-  const parsed = res.parsed_output as {
-    entries?: Array<Record<string, unknown>>
-  } | null
-  if (!parsed?.entries?.length) throw new Error('Nothing in that recap could be turned into entries.')
+  const parsed = res.parsed_output as { entries?: Array<Record<string, unknown>> } | null
+  if (!parsed?.entries?.length) throw new Error('Nothing in that could be turned into entries.')
 
-  return materializeRecap(parsed.entries, from, isToday ? now : from + 24 * HOUR, ids, text.trim())
+  return materialize(parsed.entries, from, capturedAt, ids, text.trim())
 }
 
 /** Turns "HH:MM" strings into real timestamps inside the logical day. */
-function materializeRecap(
+function materialize(
   raw: Array<Record<string, unknown>>,
   from: number,
   ceiling: number,
@@ -360,7 +201,7 @@ function materializeRecap(
       endedAt,
       summary: String(r.summary ?? '').trim() || 'Untitled',
       detail: String(r.detail ?? '').trim() || undefined,
-      category: validIds.includes(String(r.category)) ? String(r.category) : 'other',
+      category: validIds.includes(String(r.category)) ? String(r.category) : validIds[0],
       isSideQuest: Boolean(r.isSideQuest),
       sideQuestReason: String(r.sideQuestReason ?? '').trim() || undefined,
       tags: Array.isArray(r.tags) ? r.tags.slice(0, 3).map((t) => String(t).toLowerCase().trim()).filter(Boolean) : [],
@@ -386,10 +227,50 @@ function clockToTs(clock: string, from: number): number | null {
   const d = new Date(from)
   d.setHours(h, min, 0, 0)
   let ts = d.getTime()
-  // Day start hours above 0 mean early-morning clock times land on the
+  // A day start above midnight means early-morning clock times land on the
   // following calendar day.
   if (ts < from) ts += 24 * HOUR
   return ts
+}
+
+/**
+ * Used when no key is set, or when a call fails. Logs the utterance as one
+ * entry over the untracked gap with a keyword-guessed category, so the time is
+ * captured now and can be enriched later.
+ */
+export function localFallback(
+  text: string,
+  ctx: { capturedAt: number; lastEntryEnd: number | null },
+): Entry[] {
+  const trimmed = text.trim()
+  const gapMin = ctx.lastEntryEnd ? Math.round((ctx.capturedAt - ctx.lastEntryEnd) / MIN) : 30
+  const stated = parseStatedDuration(trimmed)
+  const durationMin = stated ?? Math.round(Math.min(Math.max(gapMin, 5), 8 * 60))
+  const isQuest = guessSideQuest(trimmed)
+  const summary = leadSentence(trimmed)
+  const createdAt = Date.now()
+
+  return [
+    {
+      id: crypto.randomUUID(),
+      startedAt: ctx.capturedAt - durationMin * MIN,
+      endedAt: ctx.capturedAt,
+      summary,
+      // Always keep the full utterance. Without a model there is nothing
+      // intelligent to compress it into, and losing what you said is far worse
+      // than a slightly redundant detail line.
+      detail: trimmed === summary ? undefined : trimmed,
+      category: guessCategory(trimmed),
+      isSideQuest: isQuest,
+      sideQuestReason: isQuest ? 'Detour language in the log' : undefined,
+      tags: [],
+      rawText: trimmed,
+      source: 'voice',
+      editedByUser: false,
+      createdAt,
+      updatedAt: createdAt,
+    },
+  ]
 }
 
 /** Catches "for the past 45 minutes" / "last 2 hours" without a model. */
@@ -397,7 +278,15 @@ function parseStatedDuration(text: string): number | null {
   const m = text.match(/(?:past|last|for)\s+(?:the\s+)?(\d+|an?|couple(?:\s+of)?|few|half an)\s*(hour|hr|minute|min)/i)
   if (!m) return null
   const word = m[1].toLowerCase()
-  const n = /^\d+$/.test(word) ? Number(word) : word.startsWith('a') && word !== 'an' ? 1 : word === 'an' ? 1 : word.startsWith('couple') ? 2 : word.startsWith('few') ? 3 : 0.5
+  const n = /^\d+$/.test(word)
+    ? Number(word)
+    : word.startsWith('couple')
+      ? 2
+      : word.startsWith('few')
+        ? 3
+        : word.startsWith('half')
+          ? 0.5
+          : 1
   const unit = m[2].toLowerCase().startsWith('h') ? 60 : 1
   return Math.max(1, Math.round(n * unit))
 }

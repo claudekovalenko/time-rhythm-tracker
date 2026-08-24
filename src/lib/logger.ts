@@ -1,7 +1,7 @@
-import { analyzeUtterance, localFallback, AiNotConfigured } from './ai'
+import { analyzeLog, localFallback, AiNotConfigured } from './ai'
 import { db, entriesInRange, getSettings, lastEntryEnd, listCategories, newId } from './db'
-import type { AiResult, Capture, Entry } from './types'
-import { dayEnd, dayStart, MIN } from './time'
+import type { Capture, Entry } from './types'
+import { dayEnd, dayStart } from './time'
 
 /** Outcome of trying to log one utterance. */
 export interface LogOutcome {
@@ -9,15 +9,17 @@ export interface LogOutcome {
   entries: Entry[]
   /** How the categories were produced. */
   via: 'ai' | 'local'
+  /** Existing entries the new ones displaced. */
+  replaced: Entry[]
   /** Set when the AI pass failed and we fell back. */
   warning?: string
-  note?: string
 }
 
 /**
- * Turns an utterance into entries. Never throws for AI reasons: if the model
- * is unreachable or unconfigured, the time is still logged with a keyword
- * guess and the capture is queued for a later enrichment pass.
+ * Turns whatever was said into categorized entries and files them, however
+ * much ground it covered. Never throws for AI reasons: if the model is
+ * unreachable or unconfigured, the time is still logged with a keyword guess
+ * and the capture is queued for a later enrichment pass.
  */
 export async function logUtterance(
   text: string,
@@ -30,6 +32,10 @@ export async function logUtterance(
   const settings = await getSettings()
   const categories = await listCategories()
   const prevEnd = await lastEntryEnd()
+  const existing = await entriesInRange(
+    dayStart(capturedAt, settings.dayStartHour),
+    dayEnd(capturedAt, settings.dayStartHour),
+  )
 
   const capture: Capture = {
     id: newId(),
@@ -43,20 +49,18 @@ export async function logUtterance(
   }
   await db.captures.put(capture)
 
-  let result: AiResult
+  let entries: Entry[]
   let via: LogOutcome['via'] = 'ai'
   let warning: string | undefined
 
   try {
     if (settings.aiMode === 'off') throw new AiNotConfigured()
-    result = await analyzeUtterance(trimmed, { categories, settings, capturedAt, lastEntryEnd: prevEnd })
+    entries = await analyzeLog(trimmed, { categories, settings, capturedAt, lastEntryEnd: prevEnd, existing })
   } catch (err) {
     via = 'local'
-    result = localFallback(trimmed, { capturedAt, lastEntryEnd: prevEnd })
+    entries = localFallback(trimmed, { capturedAt, lastEntryEnd: prevEnd })
     if (err instanceof AiNotConfigured) {
-      warning = navigator.onLine
-        ? 'Logged with a keyword guess — add an API key in Settings for real categorization.'
-        : undefined
+      warning = 'Logged with a keyword guess — add an API key in Settings for real categorization.'
       capture.status = settings.aiMode === 'off' ? 'done' : 'failed'
     } else if (!navigator.onLine) {
       warning = 'Offline — logged locally and queued for categorization.'
@@ -69,8 +73,8 @@ export async function logUtterance(
     capture.attempts = 1
   }
 
-  const entries = materialize(result, capturedAt, capture.id, opts.source, trimmed)
-  await db.entries.bulkPut(entries)
+  entries = entries.map((e) => ({ ...e, captureId: capture.id, source: opts.source }))
+  const replaced = await fileEntries(entries, existing)
 
   if (via === 'ai') {
     capture.status = 'done'
@@ -79,55 +83,31 @@ export async function logUtterance(
   capture.entryCount = entries.length
   await db.captures.put(capture)
 
-  return { captureId: capture.id, entries, via, warning, note: result.note }
+  return { captureId: capture.id, entries, via, replaced, warning }
 }
 
-/** Converts model offsets into real timestamps, keeping segments non-overlapping. */
-function materialize(
-  result: AiResult,
-  capturedAt: number,
-  captureId: string,
-  source: Entry['source'],
-  rawText: string,
-): Entry[] {
-  const now = Date.now()
-  const out: Entry[] = []
-  let cursor = 0 // Latest end so far, as an offset back from capturedAt.
+/**
+ * Writes new entries, clearing whatever they land on top of.
+ *
+ * Re-describing a stretch of the day is a correction, not a second copy of it,
+ * so an overlapping entry is replaced rather than stacked. Entries edited by
+ * hand are the exception: those are the person's own judgement, so the new
+ * ones yield around them instead.
+ */
+async function fileEntries(proposed: Entry[], existing: Entry[]): Promise<Entry[]> {
+  if (!proposed.length) return []
 
-  for (const seg of result.segments) {
-    let startedAt = capturedAt - seg.startOffsetMinAgo * MIN
-    let endedAt = startedAt + seg.durationMin * MIN
+  const overlaps = (a: Entry, b: Entry) => a.endedAt > b.startedAt && a.startedAt < b.endedAt
+  const protectedEntries = existing.filter((e) => e.editedByUser)
+  const keep = proposed.filter((p) => !protectedEntries.some((e) => overlaps(p, e)))
+  const replaced = existing.filter((e) => !e.editedByUser && keep.some((p) => overlaps(p, e)))
 
-    // Segments arrive earliest-first; nudge any overlap forward rather than
-    // dropping it, so no reported time silently disappears.
-    if (out.length && startedAt < cursor) {
-      const shift = cursor - startedAt
-      startedAt += shift
-      endedAt += shift
-    }
-    if (endedAt > capturedAt) endedAt = capturedAt
-    if (endedAt <= startedAt) continue
-    cursor = endedAt
+  await db.transaction('rw', db.entries, async () => {
+    if (replaced.length) await db.entries.bulkDelete(replaced.map((e) => e.id))
+    await db.entries.bulkPut(keep)
+  })
 
-    out.push({
-      id: newId(),
-      startedAt,
-      endedAt,
-      summary: seg.summary,
-      detail: seg.detail,
-      category: seg.category,
-      isSideQuest: seg.isSideQuest,
-      sideQuestReason: seg.sideQuestReason,
-      tags: seg.tags ?? [],
-      rawText,
-      source,
-      captureId,
-      editedByUser: false,
-      createdAt: now,
-      updatedAt: now,
-    })
-  }
-  return out
+  return replaced
 }
 
 /**
@@ -158,14 +138,21 @@ export async function retryPendingCaptures(): Promise<number> {
         ? Math.min(...existing.map((e) => e.startedAt))
         : await lastEntryEnd()
 
-      const result = await analyzeUtterance(capture.text, {
+      const dayEntries = await entriesInRange(
+        dayStart(capture.capturedAt, settings.dayStartHour),
+        dayEnd(capture.capturedAt, settings.dayStartHour),
+      )
+      const fresh = await analyzeLog(capture.text, {
         categories,
         settings,
         capturedAt: capture.capturedAt,
         lastEntryEnd: prevEnd,
+        // The entries this capture produced are about to be replaced, so they
+        // are not "already logged" from the model's point of view.
+        existing: dayEntries.filter((e) => e.captureId !== capture.id),
       })
-      const entries = materialize(result, capture.capturedAt, capture.id, 'voice', capture.text)
-      if (!entries.length) throw new Error('No segments after retry.')
+      const entries = fresh.map((e) => ({ ...e, captureId: capture.id }))
+      if (!entries.length) throw new Error('No entries after retry.')
 
       await db.transaction('rw', db.entries, db.captures, async () => {
         await db.entries.bulkDelete(existing.map((e) => e.id))
@@ -189,50 +176,6 @@ export async function retryPendingCaptures(): Promise<number> {
     }
   }
   return fixed
-}
-
-/**
- * Commits a reconstructed day. A recap usually covers ground that is already
- * logged, so overlaps are resolved explicitly rather than silently duplicated.
- *
- * - 'replace' drops existing entries that overlap the recap's span, except
- *   ones the person edited by hand — those are their own judgement and are
- *   kept, with the recap yielding around them.
- * - 'merge' keeps everything and lets both sets stand.
- */
-export async function commitDayRecap(
-  proposed: Entry[],
-  mode: 'replace' | 'merge',
-  dayAnchor: number,
-  dayStartHour: number,
-): Promise<{ added: number; removed: number; keptEdited: number }> {
-  if (!proposed.length) return { added: 0, removed: 0, keptEdited: 0 }
-
-  const from = dayStart(dayAnchor, dayStartHour)
-  const to = dayEnd(dayAnchor, dayStartHour)
-  const existing = await entriesInRange(from, to)
-
-  const spanStart = Math.min(...proposed.map((e) => e.startedAt))
-  const spanEnd = Math.max(...proposed.map((e) => e.endedAt))
-
-  let toRemove: Entry[] = []
-  let keptEdited = 0
-
-  if (mode === 'replace') {
-    const overlapping = existing.filter((e) => e.endedAt > spanStart && e.startedAt < spanEnd)
-    keptEdited = overlapping.filter((e) => e.editedByUser).length
-    toRemove = overlapping.filter((e) => !e.editedByUser)
-  }
-
-  const protectedEntries = mode === 'replace' ? existing.filter((e) => e.editedByUser) : []
-  const keep = proposed.filter((p) => !protectedEntries.some((e) => e.endedAt > p.startedAt && e.startedAt < p.endedAt))
-
-  await db.transaction('rw', db.entries, async () => {
-    if (toRemove.length) await db.entries.bulkDelete(toRemove.map((e) => e.id))
-    await db.entries.bulkPut(keep)
-  })
-
-  return { added: keep.length, removed: toRemove.length, keptEdited }
 }
 
 /** Count of captures still waiting on a successful AI pass. */

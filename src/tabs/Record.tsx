@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { db, entriesInRange, lastEntryEnd, listCategories } from '../lib/db'
-import { commitDayRecap, logUtterance } from '../lib/logger'
-import { analyzeDayRecap } from '../lib/ai'
+import { db, lastEntryEnd } from '../lib/db'
+import { logUtterance } from '../lib/logger'
 import { VoiceCapture, audioRecordingAvailable, speechRecognitionAvailable } from '../lib/speech'
 import type { Category, Entry, Settings } from '../lib/types'
-import { MIN, dayEnd, dayStart, fmtAgo, fmtDuration } from '../lib/time'
+import { MIN, fmtAgo, fmtDuration } from '../lib/time'
 import EntryRow from '../components/EntryRow'
 import EditSheet from '../components/EditSheet'
-import RecapSheet from '../components/RecapSheet'
 
 type Phase = 'idle' | 'recording' | 'working'
 
@@ -35,8 +33,6 @@ export default function RecordTab({
   const [draft, setDraft] = useState('')
   const [justLogged, setJustLogged] = useState<Entry[] | null>(null)
   const [editing, setEditing] = useState<Entry | null>(null)
-  const [mode, setMode] = useState<'now' | 'day'>('now')
-  const [recap, setRecap] = useState<{ proposed: Entry[]; existingCount: number } | null>(null)
 
   const captureRef = useRef<VoiceCapture | null>(null)
   const startedRef = useRef(0)
@@ -65,11 +61,11 @@ export default function RecordTab({
         setInterim('')
         setDraft('')
         setTyping(false)
-        if (outcome.note) notify(outcome.note)
-        else if (outcome.warning) notify(outcome.warning)
+        if (outcome.warning) notify(outcome.warning)
         else {
           const n = outcome.entries.length
-          notify(n === 1 ? 'Logged 1 entry.' : `Logged ${n} entries.`)
+          const base = n === 1 ? 'Logged 1 entry' : `Logged ${n} entries`
+          notify(outcome.replaced.length ? `${base}, replacing ${outcome.replaced.length}.` : `${base}.`)
         }
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Could not log that.')
@@ -80,34 +76,6 @@ export default function RecordTab({
       }
     },
     [notify],
-  )
-
-  /** Whole-day mode: reconstruct the day, then review before writing. */
-  const runRecap = useCallback(
-    async (text: string) => {
-      setPhase('working')
-      try {
-        const cats = await listCategories()
-        const anchor = Date.now()
-        const existing = await entriesInRange(dayStart(anchor, settings.dayStartHour), dayEnd(anchor, settings.dayStartHour))
-        const proposed = await analyzeDayRecap(text, { categories: cats, settings, dayAnchor: anchor, existing })
-        setRecap({ proposed, existingCount: existing.length })
-        setFinalText('')
-        setInterim('')
-        setDraft('')
-        setTyping(false)
-      } catch (err) {
-        // The recap has no keyword fallback — reconstructing hours of a day
-        // from vague narration is not something regexes can fake, so say so
-        // rather than writing something wrong.
-        notify(err instanceof Error ? err.message : 'Could not read that recap.')
-      } finally {
-        setPhase('idle')
-        setElapsed(0)
-        setLevel(0)
-      }
-    },
-    [notify, settings],
   )
 
   const startRecording = useCallback(async () => {
@@ -151,9 +119,8 @@ export default function RecordTab({
       setTyping(true)
       return
     }
-    if (mode === 'day') await runRecap(result.text)
-    else await submit(result.text, 'voice', capturedAt, result.audio)
-  }, [submit, runRecap, mode])
+    await submit(result.text, 'voice', capturedAt, result.audio)
+  }, [submit])
 
   const toggle = useCallback(() => {
     if (phase === 'idle') void startRecording()
@@ -193,27 +160,6 @@ export default function RecordTab({
           </div>
         )}
 
-        {phase === 'idle' && settings.aiMode !== 'off' && (
-          <div className="mode-switch" role="group" aria-label="What are you logging?">
-            <button
-              type="button"
-              className="mode-switch__btn"
-              aria-pressed={mode === 'now'}
-              onClick={() => setMode('now')}
-            >
-              Just now
-            </button>
-            <button
-              type="button"
-              className="mode-switch__btn"
-              aria-pressed={mode === 'day'}
-              onClick={() => setMode('day')}
-            >
-              Whole day
-            </button>
-          </div>
-        )}
-
         <button
           type="button"
           className="record__button"
@@ -240,12 +186,8 @@ export default function RecordTab({
 
         <p className="card__sub" style={{ margin: 0, textAlign: 'center' }}>
           {phase === 'recording'
-            ? mode === 'day'
-              ? 'Take your time — walk through the whole day. Tap again when you are done.'
-              : 'Tap again when you are done.'
-            : mode === 'day'
-              ? 'Talk through how the day has gone so far — start to now, in any order, however long it takes.'
-              : 'Say what you just did — "spent the last hour debugging checkout, then got pulled into a support thread."'}
+            ? 'Take as long as you like. Tap again when you are done.'
+            : 'Say what you have been doing — a minute or the whole day. It gets split up and sorted for you.'}
         </p>
 
         {(phase === 'recording' || finalText || interim) && (
@@ -279,21 +221,13 @@ export default function RecordTab({
                     className="textarea"
                     value={draft}
                     autoFocus
-                    placeholder={
-                      mode === 'day'
-                        ? 'Started around 8 with email, standup at 9:30, then the migration until lunch. Got pulled into an incident about 2 that ate most of the afternoon…'
-                        : 'Past 45 minutes: reviewed the migration PR, then got sidetracked fixing the flaky test.'
-                    }
+                    placeholder="Past 45 minutes on the migration PR — or the whole day: started around 8 with email, standup at 9:30, incident about 2 that ate the afternoon…"
                     onChange={(e) => setDraft(e.target.value)}
                   />
                 </label>
                 <div className="row">
-                  <button
-                    className="btn btn--primary"
-                    disabled={!draft.trim()}
-                    onClick={() => (mode === 'day' ? void runRecap(draft) : void submit(draft, 'text', Date.now()))}
-                  >
-                    {mode === 'day' ? 'Read the day' : 'Log it'}
+                  <button className="btn btn--primary" disabled={!draft.trim()} onClick={() => void submit(draft, 'text', Date.now())}>
+                    Log it
                   </button>
                   <button className="btn btn--ghost" onClick={() => { setTyping(false); setDraft('') }}>
                     Cancel
@@ -302,7 +236,7 @@ export default function RecordTab({
               </>
             ) : (
               <button className="btn btn--ghost btn--block" onClick={() => setTyping(true)}>
-                {mode === 'day' ? 'Type the day instead' : 'Type it instead'}
+                Type it instead
               </button>
             )}
           </div>
@@ -344,27 +278,6 @@ export default function RecordTab({
           </div>
         </div>
       </div>
-
-      {recap && (
-        <RecapSheet
-          proposed={recap.proposed}
-          existingCount={recap.existingCount}
-          categories={categories}
-          onCancel={() => setRecap(null)}
-          onCommit={(commitMode) => {
-            void (async () => {
-              const res = await commitDayRecap(recap.proposed, commitMode, Date.now(), settings.dayStartHour)
-              setRecap(null)
-              const kept = res.keptEdited ? `, kept ${res.keptEdited} you had edited` : ''
-              notify(
-                res.removed
-                  ? `Saved ${res.added}, replaced ${res.removed}${kept}.`
-                  : `Saved ${res.added} ${res.added === 1 ? 'entry' : 'entries'}${kept}.`,
-              )
-            })()
-          }}
-        />
-      )}
 
       {editing && (
         <EditSheet
