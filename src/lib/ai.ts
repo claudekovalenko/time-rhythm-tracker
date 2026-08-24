@@ -2,7 +2,7 @@ import Anthropic from '@anthropic-ai/sdk'
 import { jsonSchemaOutputFormat } from '@anthropic-ai/sdk/helpers/json-schema'
 import type { AiResult, Category, Entry, Settings } from './types'
 import { guessCategory, guessSideQuest } from './categories'
-import { fmtClock, MIN } from './time'
+import { dayKey, dayStart, fmtClock, HOUR, MIN } from './time'
 
 export class AiNotConfigured extends Error {
   constructor() {
@@ -182,11 +182,15 @@ export function localFallback(text: string, ctx: Pick<AnalyzeContext, 'capturedA
   const durationMin = Math.round(Math.min(Math.max(gapMin, 5), 8 * 60))
   const stated = parseStatedDuration(text)
   const finalDuration = stated ?? durationMin
+  const summary = leadSentence(text)
   return {
     segments: [
       {
-        summary: firstWords(text, 8),
-        detail: text.length > 60 ? text : undefined,
+        summary,
+        // Always keep the full utterance. Without a model there is nothing
+        // intelligent to compress it into, and losing what you said is far
+        // worse than a slightly redundant detail line.
+        detail: text.trim() === summary ? undefined : text.trim(),
         category: guessCategory(text),
         isSideQuest: guessSideQuest(text),
         sideQuestReason: guessSideQuest(text) ? 'Detour language in the log' : undefined,
@@ -196,6 +200,196 @@ export function localFallback(text: string, ctx: Pick<AnalyzeContext, 'capturedA
       },
     ],
   }
+}
+
+/* ---------------------------------------------------------------
+   Day recap — one long "here is how today went" instead of one short
+   "here is what I just did". Absolute clock times fit how people
+   actually narrate a whole day ("standup at 9:30, then until lunch").
+   --------------------------------------------------------------- */
+
+function recapSchema(categoryIds: string[]) {
+  return {
+    type: 'object',
+    properties: {
+      entries: {
+        type: 'array',
+        description: 'Every distinct activity mentioned, earliest first.',
+        items: {
+          type: 'object',
+          properties: {
+            summary: { type: 'string', description: 'Under 8 words, past tense, specific.' },
+            detail: { type: 'string', description: 'Extra substance from the recap. Empty string if none.' },
+            category: { type: 'string', enum: categoryIds },
+            isSideQuest: { type: 'boolean' },
+            sideQuestReason: { type: 'string', description: 'Empty string when not a side quest.' },
+            tags: { type: 'array', items: { type: 'string' }, description: '0-3 lowercase topic tags.' },
+            startTime: { type: 'string', description: '24-hour local clock time, HH:MM, e.g. "09:30".' },
+            endTime: { type: 'string', description: '24-hour local clock time, HH:MM, e.g. "11:00".' },
+            uncertain: { type: 'boolean', description: 'True when the timing was inferred rather than stated.' },
+          },
+          required: ['summary', 'detail', 'category', 'isSideQuest', 'sideQuestReason', 'tags', 'startTime', 'endTime', 'uncertain'],
+          additionalProperties: false,
+        },
+      },
+      note: { type: 'string', description: 'Empty string unless something could not be placed.' },
+    },
+    required: ['entries', 'note'],
+    additionalProperties: false,
+  } as const
+}
+
+export interface RecapContext {
+  categories: Category[]
+  settings: Settings
+  /** Any timestamp inside the day being reconstructed. */
+  dayAnchor: number
+  /** Entries already logged for that day, so the model can work around them. */
+  existing: Entry[]
+}
+
+/**
+ * Reconstructs a whole day from one long spoken recap. Unlike
+ * analyzeUtterance this is not anchored to "just now" — it lays out the day
+ * on the clock from whatever the person narrates, in any order.
+ */
+export async function analyzeDayRecap(text: string, ctx: RecapContext): Promise<Entry[]> {
+  const { categories, settings, dayAnchor, existing } = ctx
+  const ids = categories.filter((c) => !c.archived).map((c) => c.id)
+  const anthropic = client(settings)
+
+  const from = dayStart(dayAnchor, settings.dayStartHour)
+  const now = Date.now()
+  const isToday = dayKey(dayAnchor, settings.dayStartHour) === dayKey(now, settings.dayStartHour)
+
+  const taxonomy = categories
+    .filter((c) => !c.archived)
+    .map((c) => `- ${c.id}: ${c.label}${c.hint ? ` — ${c.hint}` : ''}`)
+    .join('\n')
+
+  const alreadyLogged = existing.length
+    ? `Already logged for this day (do not duplicate these unless the recap clearly revises them):\n${existing
+        .map((e) => `- ${fmtClock(e.startedAt)}–${fmtClock(e.endedAt)} ${e.summary}`)
+        .join('\n')}`
+    : 'Nothing has been logged for this day yet.'
+
+  const res = await anthropic.messages.parse({
+    model: settings.model,
+    // A full day can be a dozen-plus entries; leave room rather than truncate.
+    max_tokens: 8192,
+    output_config: {
+      // Harder than a single utterance: times must be reconciled across a
+      // whole narration, so give it more room to reason than the quick path.
+      effort: 'medium',
+      format: jsonSchemaOutputFormat(recapSchema(ids) as never),
+    },
+    system: `You reconstruct a person's whole day from a long, rambling spoken recap of how it went.
+
+They are talking freely, out of order, with vague timing ("late morning", "after lunch", "a couple hours"). Turn all of it into a clean, ordered set of time entries.
+
+## Categories
+${taxonomy}
+
+## Placing entries on the clock
+- Give every entry a startTime and endTime as 24-hour local clock times, "HH:MM".
+- Honour stated clock times exactly. "Standup at 9:30" starts at 09:30.
+- Resolve relative language against the rest of the day: "after lunch" starts when lunch ended; "first thing" is the start of their day; "a couple hours on X" is a 2-hour block placed where the narration puts it.
+- Entries must not overlap. Order them earliest first.
+- Set \`uncertain\` true when you placed or sized something from inference rather than a stated time, so they know what to check.
+- Do not invent activities that were not mentioned, and do not pad vague statements into precise-looking blocks beyond what was said.
+- Leave real gaps as gaps. An unaccounted hour is information, not a problem to paper over.
+
+## Coverage
+Capture everything mentioned, including meals, breaks, commutes, and interruptions. A recap of a whole day usually yields many entries — do not compress it into three.
+
+## Side quests
+A side quest is work that was not what they set out to do — an unplanned detour, a rabbit hole, an interruption they got pulled into, something that displaced their intent. Set \`isSideQuest\` only when the recap signals that; routine planned work and deliberate breaks are not side quests. \`sideQuestReason\` is a short phrase, or an empty string.
+
+## Summaries
+Past tense, under 8 words, specific: "Debugged Stripe webhook retries", not "Worked on stuff". Anything that does not fit goes in \`detail\`.
+${settings.contextNote ? `\n## About this person's work\n${settings.contextNote}\n` : ''}
+Return only the structured object.`,
+    messages: [
+      {
+        role: 'user',
+        content: `The day being reconstructed starts at ${fmtClock(from)} and runs 24 hours from there.
+${isToday ? `It is currently ${fmtClock(now)}, so nothing should be placed after that.` : 'This is a past day, so it may run to its end.'}
+
+${alreadyLogged}
+
+Here is the recap:
+"""
+${text.trim()}
+"""`,
+      },
+    ],
+  })
+
+  const parsed = res.parsed_output as {
+    entries?: Array<Record<string, unknown>>
+  } | null
+  if (!parsed?.entries?.length) throw new Error('Nothing in that recap could be turned into entries.')
+
+  return materializeRecap(parsed.entries, from, isToday ? now : from + 24 * HOUR, ids, text.trim())
+}
+
+/** Turns "HH:MM" strings into real timestamps inside the logical day. */
+function materializeRecap(
+  raw: Array<Record<string, unknown>>,
+  from: number,
+  ceiling: number,
+  validIds: string[],
+  rawText: string,
+): Entry[] {
+  const createdAt = Date.now()
+  const out: Entry[] = []
+
+  for (const r of raw) {
+    const startedAt = clockToTs(String(r.startTime ?? ''), from)
+    let endedAt = clockToTs(String(r.endTime ?? ''), from)
+    if (startedAt === null || endedAt === null) continue
+    // A block ending "before" it starts crossed the day boundary.
+    if (endedAt <= startedAt) endedAt += 24 * HOUR
+    if (startedAt >= ceiling) continue
+    if (endedAt > ceiling) endedAt = ceiling
+    if (endedAt <= startedAt) continue
+
+    out.push({
+      id: crypto.randomUUID(),
+      startedAt,
+      endedAt,
+      summary: String(r.summary ?? '').trim() || 'Untitled',
+      detail: String(r.detail ?? '').trim() || undefined,
+      category: validIds.includes(String(r.category)) ? String(r.category) : 'other',
+      isSideQuest: Boolean(r.isSideQuest),
+      sideQuestReason: String(r.sideQuestReason ?? '').trim() || undefined,
+      tags: Array.isArray(r.tags) ? r.tags.slice(0, 3).map((t) => String(t).toLowerCase().trim()).filter(Boolean) : [],
+      rawText,
+      source: 'voice',
+      editedByUser: false,
+      createdAt,
+      updatedAt: createdAt,
+    })
+  }
+
+  return out.sort((a, b) => a.startedAt - b.startedAt)
+}
+
+/** "09:30" -> timestamp inside the logical day beginning at `from`. */
+function clockToTs(clock: string, from: number): number | null {
+  const m = clock.match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return null
+  const h = Number(m[1])
+  const min = Number(m[2])
+  if (h > 23 || min > 59) return null
+
+  const d = new Date(from)
+  d.setHours(h, min, 0, 0)
+  let ts = d.getTime()
+  // Day start hours above 0 mean early-morning clock times land on the
+  // following calendar day.
+  if (ts < from) ts += 24 * HOUR
+  return ts
 }
 
 /** Catches "for the past 45 minutes" / "last 2 hours" without a model. */
@@ -208,9 +402,17 @@ function parseStatedDuration(text: string): number | null {
   return Math.max(1, Math.round(n * unit))
 }
 
-function firstWords(text: string, n: number): string {
-  const words = text.trim().split(/\s+/)
-  return words.length <= n ? text.trim() : words.slice(0, n).join(' ') + '…'
+/**
+ * Title for the no-model path: the first sentence, or a word-boundary trim of
+ * it. Cutting at a sentence keeps a readable thought instead of a fragment.
+ */
+function leadSentence(text: string, max = 54): string {
+  const trimmed = text.trim()
+  const firstSentence = trimmed.split(/(?<=[.!?])\s+/)[0] ?? trimmed
+  if (firstSentence.length <= max) return firstSentence
+  const clipped = firstSentence.slice(0, max)
+  const lastSpace = clipped.lastIndexOf(' ')
+  return (lastSpace > max * 0.5 ? clipped.slice(0, lastSpace) : clipped).replace(/[,;:]$/, '') + '…'
 }
 
 /** A short narrative read on a finished (or in-progress) day. */

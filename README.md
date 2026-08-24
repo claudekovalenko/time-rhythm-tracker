@@ -8,7 +8,9 @@ Hit one button, say *"spent the last hour debugging checkout, then got pulled in
 
 **Record** — one large button. While you hold a recording it runs live speech-to-text *and* keeps the audio as a safety net, so a transcription failure never loses what you said. There's a "type it instead" path for when talking isn't an option.
 
-**One utterance can become several entries.** The model splits what you said into distinct activities, gives each a category, a duration, and a start time, and decides whether it was a side quest. It knows when your last entry ended, so if you don't state a window it fills the untracked gap exactly.
+**Two capture modes.** *Just now* is the quick one — one utterance, split into however many activities it covers, placed on the clock. The model knows when your last entry ended, so if you don't state a window it fills the untracked gap exactly.
+
+*Whole day* is for catching up: talk for as long as you like about how the day has gone, in any order, with vague timing ("standup at 9:30, then the migration until lunch, incident around 2"). It reconstructs the whole day on the clock and shows you the result for review before saving — with anything it had to infer marked, and a choice to replace what's already logged or keep both. Entries you edited by hand are never overwritten.
 
 **Side quests** are tracked as a first-class thing: unplanned detours, rabbit holes, interruptions you got pulled into. The model flags them from how you talk ("got sidetracked", "meant to X but", "ended up"), you can toggle any entry by hand, and Insights shows which detours keep recurring.
 

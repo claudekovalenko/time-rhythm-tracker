@@ -50,7 +50,15 @@ export default function App() {
   return (
     <div className="app">
       <main className="app__main">
-        {tab === 'record' && <RecordTab settings={settings} categories={categories} notify={notify} onGoToDay={() => setTab('today')} />}
+        {tab === 'record' && (
+          <RecordTab
+            settings={settings}
+            categories={categories}
+            notify={notify}
+            onGoToDay={() => setTab('today')}
+            onGoToSettings={() => setTab('settings')}
+          />
+        )}
         {tab === 'today' && <TodayTab settings={settings} categories={categories} notify={notify} />}
         {tab === 'insights' && <InsightsTab settings={settings} categories={categories} notify={notify} />}
         {tab === 'settings' && <SettingsTab settings={settings} categories={categories} notify={notify} />}

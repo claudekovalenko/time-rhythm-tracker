@@ -1,7 +1,7 @@
 import { analyzeUtterance, localFallback, AiNotConfigured } from './ai'
-import { db, getSettings, lastEntryEnd, listCategories, newId } from './db'
+import { db, entriesInRange, getSettings, lastEntryEnd, listCategories, newId } from './db'
 import type { AiResult, Capture, Entry } from './types'
-import { MIN } from './time'
+import { dayEnd, dayStart, MIN } from './time'
 
 /** Outcome of trying to log one utterance. */
 export interface LogOutcome {
@@ -189,6 +189,50 @@ export async function retryPendingCaptures(): Promise<number> {
     }
   }
   return fixed
+}
+
+/**
+ * Commits a reconstructed day. A recap usually covers ground that is already
+ * logged, so overlaps are resolved explicitly rather than silently duplicated.
+ *
+ * - 'replace' drops existing entries that overlap the recap's span, except
+ *   ones the person edited by hand — those are their own judgement and are
+ *   kept, with the recap yielding around them.
+ * - 'merge' keeps everything and lets both sets stand.
+ */
+export async function commitDayRecap(
+  proposed: Entry[],
+  mode: 'replace' | 'merge',
+  dayAnchor: number,
+  dayStartHour: number,
+): Promise<{ added: number; removed: number; keptEdited: number }> {
+  if (!proposed.length) return { added: 0, removed: 0, keptEdited: 0 }
+
+  const from = dayStart(dayAnchor, dayStartHour)
+  const to = dayEnd(dayAnchor, dayStartHour)
+  const existing = await entriesInRange(from, to)
+
+  const spanStart = Math.min(...proposed.map((e) => e.startedAt))
+  const spanEnd = Math.max(...proposed.map((e) => e.endedAt))
+
+  let toRemove: Entry[] = []
+  let keptEdited = 0
+
+  if (mode === 'replace') {
+    const overlapping = existing.filter((e) => e.endedAt > spanStart && e.startedAt < spanEnd)
+    keptEdited = overlapping.filter((e) => e.editedByUser).length
+    toRemove = overlapping.filter((e) => !e.editedByUser)
+  }
+
+  const protectedEntries = mode === 'replace' ? existing.filter((e) => e.editedByUser) : []
+  const keep = proposed.filter((p) => !protectedEntries.some((e) => e.endedAt > p.startedAt && e.startedAt < p.endedAt))
+
+  await db.transaction('rw', db.entries, async () => {
+    if (toRemove.length) await db.entries.bulkDelete(toRemove.map((e) => e.id))
+    await db.entries.bulkPut(keep)
+  })
+
+  return { added: keep.length, removed: toRemove.length, keptEdited }
 }
 
 /** Count of captures still waiting on a successful AI pass. */
