@@ -24,7 +24,7 @@ export const db = new RhythmDB()
 export const DEFAULT_SETTINGS: Settings = {
   id: 'settings',
   aiMode: 'off',
-  model: 'claude-sonnet-5',
+  model: 'claude-opus-5',
   transcribeMode: 'speech-api',
   dayStartHour: 4,
   gapNudgeMinutes: 90,

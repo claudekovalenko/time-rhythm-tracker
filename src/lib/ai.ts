@@ -32,6 +32,15 @@ function client(s: Settings): Anthropic {
 }
 
 /**
+ * `output_config.effort` is not accepted by every model — Haiku 4.5 rejects
+ * the request outright — so it is only sent where it is supported.
+ */
+function effortFor(model: string, level: 'low' | 'medium'): { effort: typeof level } | Record<string, never> {
+  const supportsEffort = /^claude-(opus-5|opus-4-[678]|sonnet-5|sonnet-4-6|fable-5|mythos-5)/.test(model)
+  return supportsEffort ? { effort: level } : {}
+}
+
+/**
  * One schema for everything you say. Absolute clock times rather than offsets,
  * because they work equally well for "the past 45 minutes" and for a whole
  * morning narrated out of order.
@@ -115,7 +124,7 @@ export async function analyzeLog(text: string, ctx: LogContext): Promise<Entry[]
     // fifteen. Leave room rather than truncate mid-day.
     max_tokens: 8192,
     output_config: {
-      effort: 'medium',
+      ...effortFor(settings.model, 'medium'),
       format: jsonSchemaOutputFormat(logSchema(ids) as never),
     },
     system: `You turn what someone says about their time into structured entries and sort them into categories.
@@ -323,7 +332,7 @@ export async function summarizeDay(
   const res = await anthropic.messages.create({
     model: settings.model,
     max_tokens: 1024,
-    output_config: { effort: 'low' },
+    output_config: { ...effortFor(settings.model, 'low') },
     system: `You read one person's time log for a day and tell them what actually happened to their time.
 
 Write 3-5 sentences, plain and direct, second person. Lead with the shape of the day, not a list — they can already see the list. Name the largest real pattern: where the time concentrated, what got fragmented, what the side quests cost them. If something is genuinely worth noting, note it once; do not manufacture concern about a normal day, and do not give advice unless the data clearly supports it. No headings, no bullet points, no preamble.`,
